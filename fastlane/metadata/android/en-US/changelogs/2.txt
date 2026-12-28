@@ -1,0 +1,8 @@
+Security & branding unification release v1.0.1:
+- Unified repository URLs and metadata under Rappers Socials (Rappers-Socials).
+- Strict API allowlist for user profiles so emails, phone numbers, and internal fields are never leaked publicly.
+- Hardened password recovery with salted HMAC-SHA256 hashed codes, 5-attempt lockout, cooldown, and session revocation.
+- Unified login errors against account enumeration plus API and auth rate limiting.
+- Real magic-bytes validation on uploaded media and fonts (blocking SVG and spoofed files).
+- Private chat attachments isolated outside /uploads and served via membership check or short-lived HMAC signed URLs.
+- Group/direct chat member validation, strict WebSocket/Cypher room authorization, URL sanitization, hardened CORS, and guarded reset script.

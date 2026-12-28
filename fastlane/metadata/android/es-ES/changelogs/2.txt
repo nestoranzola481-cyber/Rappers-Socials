@@ -1,0 +1,8 @@
+Actualización de seguridad y unificación v1.0.1:
+- Repositorio y metadatos unificados como Rappers Socials (Rappers-Socials).
+- Privacidad de perfiles: allowlist estricta en API para no exponer correo, teléfono ni campos internos de otros usuarios.
+- Recuperación de contraseña reforzada con hash HMAC-SHA256, bloqueo tras 5 intentos fallidos, enfriamiento y revocación de sesiones previas.
+- Login con respuesta unificada anti-enumeración y rate limiting en rutas de autenticación y API.
+- Validación real de archivos subidos por magic bytes (bloqueo de SVG y archivos falsos).
+- Adjuntos privados del chat aislados fuera de /uploads y servidos con firma HMAC temporal y control de membresía.
+- Validación de miembros en chats grupales/directos, autorización estricta en WebSocket/Cypher, URLs seguras, CORS endurecido y script de limpieza protegido.

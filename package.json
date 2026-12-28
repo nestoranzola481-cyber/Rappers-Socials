@@ -1,7 +1,7 @@
 {
   "name": "rappers-socials",
-  "version": "1.0.0",
-  "versionCode": 1,
+  "version": "1.0.1",
+  "versionCode": 2,
   "license": "MIT",
   "type": "module",
   "description": "Rappers Socials - Hip-Hop Community Social Network (US, Latino & Global)",
@@ -17,6 +17,7 @@
     "start": "NODE_ENV=production node server/index.js",
     "reset:clean": "node server/resetClean.js",
     "test:security": "node scripts/test_security.mjs",
+    "test:backup": "node scripts/test_backup_restore.mjs",
     "start:clean": "SEED_DEMO=false NODE_ENV=production node server/index.js"
   },
   "dependencies": {

@@ -4,7 +4,7 @@ Este repositorio ya cumple con la estructura estándar para distribución de có
 - **Licencia:** `LICENSE` (MIT)
 - **App ID:** `com.rapperssocials.app`
 - **Metadatos Fastlane:** `fastlane/metadata/android/es-ES/` y `en-US/`
-- **Releases firmados automáticos:** `.github/workflows/build-android.yml` al hacer `git push origin v1.0.0` (o cualquier tag `v*`).
+- **Releases firmados automáticos:** `.github/workflows/build-android.yml` al hacer `git push origin v1.0.1` (o cualquier tag `v*`).
 
 ---
 
@@ -61,9 +61,9 @@ RepoType: git
 Repo: https://github.com/nestoranzola481-cyber/Rappers-Socials.git
 
 Builds:
-  - versionName: 1.0.0
-    versionCode: 1
-    commit: v1.0.0
+  - versionName: 1.0.1
+    versionCode: 2
+    commit: v1.0.1
     subdir: android/app
     gradle:
       - yes
