@@ -16,6 +16,7 @@
     "build": "vite build",
     "start": "NODE_ENV=production node server/index.js",
     "reset:clean": "node server/resetClean.js",
+    "test:security": "node scripts/test_security.mjs",
     "start:clean": "SEED_DEMO=false NODE_ENV=production node server/index.js"
   },
   "dependencies": {

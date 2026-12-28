@@ -4,10 +4,17 @@ import fs from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import cors from 'cors';
+import multer from 'multer';
 import { WebSocketServer } from 'ws';
 import { initDatabase, isTursoEnabled, UPLOADS_DIR } from './db.js';
-import { getStorageMode } from './upload.js';
+import { getStorageMode, UploadValidationError } from './upload.js';
 import { getUserByToken } from './auth.js';
+import {
+  createRateLimiter,
+  createSimpleQuota,
+  hasConfiguredSigningSecret,
+  parsePositiveInt,
+} from './security.js';
 import { startNewsScheduler } from './newsFetcher.js';
 import authRoutes from './routes/auth.js';
 import usersRoutes from './routes/users.js';
@@ -20,17 +27,105 @@ import { createCypherRouter } from './routes/cypher.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PORT = Number(process.env.PORT || 3001);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Non-secret startup readiness warnings
+if (IS_PROD) {
+  if (!isTursoEnabled) {
+    console.warn('⚠️  [config] NODE_ENV=production sin TURSO_DATABASE_URL/TURSO_AUTH_TOKEN: usando SQLite local.');
+  }
+  if (getStorageMode() !== 'cloudinary') {
+    console.warn('⚠️  [config] NODE_ENV=production sin Cloudinary: archivos guardados en disco local.');
+  }
+  if (!hasConfiguredSigningSecret()) {
+    console.warn('⚠️  [config] APP_SIGNING_SECRET/SESSION_SECRET no configurado: se generó clave efímera para esta sesión.');
+  }
+}
 
 await initDatabase();
 
 const app = express();
-const allowedOrigins = (process.env.CORS_ORIGIN || '').split(',').map((s) => s.trim()).filter(Boolean);
-app.use(cors(allowedOrigins.length ? { origin: allowedOrigins, credentials: true } : undefined));
-app.use(express.json({ limit: '15mb' }));
-app.use('/uploads', express.static(UPLOADS_DIR));
+app.disable('x-powered-by');
+if (process.env.TRUST_PROXY === '1' || IS_PROD) {
+  app.set('trust proxy', 1);
+}
+
+// Baseline security headers
+app.use((_req, res, next) => {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  next();
+});
+
+// Strict CORS configuration (in production, empty CORS_ORIGIN allows same-origin only)
+const allowedOrigins = (process.env.CORS_ORIGIN || '')
+  .split(',')
+  .map((s) => s.trim())
+  .filter(Boolean);
+
+if (IS_PROD && allowedOrigins.length === 0) {
+  console.warn('⚠️  [config] CORS_ORIGIN vacío en producción: solo se permitirán peticiones same-origin.');
+}
+
+app.use(
+  cors({
+    origin(origin, callback) {
+      // Allow non-browser / same-origin requests without Origin header
+      if (!origin) return callback(null, true);
+      if (allowedOrigins.length > 0) {
+        return callback(null, allowedOrigins.includes(origin));
+      }
+      if (!IS_PROD) {
+        return callback(null, true);
+      }
+      // Production with empty CORS_ORIGIN: deny cross-origin CORS headers
+      return callback(null, false);
+    },
+    credentials: true,
+  })
+);
+
+app.use(express.json({ limit: '2mb' }));
+
+// Global API rate limiter
+const apiRateLimiter = createRateLimiter({
+  windowMs: 60 * 1000,
+  max: 300,
+  message: 'Demasiadas peticiones a la API. Espera un momento.',
+});
+app.use('/api', apiRateLimiter);
+
+// Block any accidental access to private directories under /uploads
+app.use('/uploads', (req, res, next) => {
+  const reqPath = String(req.path || '').toLowerCase();
+  if (reqPath.startsWith('/private') || reqPath.includes('..')) {
+    return res.status(403).json({ error: 'Acceso denegado' });
+  }
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  next();
+});
+app.use(
+  '/uploads',
+  express.static(UPLOADS_DIR, {
+    dotfiles: 'deny',
+    index: false,
+    setHeaders(res) {
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+    },
+  })
+);
 
 const server = http.createServer(app);
-const wss = new WebSocketServer({ server, path: '/ws' });
+server.headersTimeout = 20_000;
+server.requestTimeout = 120_000;
+server.keepAliveTimeout = 65_000;
+
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: 64 * 1024, // 64 KB max frame size
+});
 
 // Map userId -> Set<WebSocket>
 const clientsByUser = new Map();
@@ -86,6 +181,11 @@ function getRoomParticipantIds(room) {
   return [...ids];
 }
 
+function isUserInRoom(room, userId) {
+  const uid = Number(userId);
+  return Number(room.hostId) === uid || room.viewers.has(uid);
+}
+
 function endCypherRoom(roomId) {
   const room = cypherRooms.get(roomId);
   if (!room) return;
@@ -125,6 +225,7 @@ wss.on('connection', async (ws, req) => {
     }
 
     const uid = Number(user.id);
+    const checkQuota = createSimpleQuota();
     ws.userId = uid;
     ws.userMeta = { id: uid, display_name: user.display_name, username: user.username, avatar_url: user.avatar_url };
     if (!clientsByUser.has(uid)) clientsByUser.set(uid, new Set());
@@ -141,17 +242,29 @@ wss.on('connection', async (ws, req) => {
     ws.send(JSON.stringify({ type: 'connected', userId: uid }));
 
     ws.on('message', (raw) => {
+      if (!checkQuota(`all:${uid}`, 80, 5000)) {
+        ws.send(JSON.stringify({ type: 'cypher_error', error: 'Demasiados mensajes. Reduce la frecuencia.' }));
+        return;
+      }
+
       let msg;
       try {
         msg = JSON.parse(String(raw));
       } catch {
         return;
       }
-      if (!msg?.type) return;
+      if (!msg || typeof msg !== 'object' || typeof msg.type !== 'string') return;
+      if (msg.roomId !== undefined && typeof msg.roomId !== 'string') return;
 
       const room = msg.roomId ? cypherRooms.get(msg.roomId) : null;
+      if (!room) {
+        if (msg.type.startsWith('cypher_')) {
+          ws.send(JSON.stringify({ type: 'cypher_error', error: 'Sala no encontrada o finalizada.' }));
+        }
+        return;
+      }
 
-      if (msg.type === 'cypher_join' && room) {
+      if (msg.type === 'cypher_join') {
         if (Number(room.hostId) === uid) {
           ws.send(JSON.stringify({ type: 'cypher_room_state', room: serializeCypherRoom(room) }));
           return;
@@ -170,17 +283,34 @@ wss.on('connection', async (ws, req) => {
           viewerCount: room.viewers.size,
           room: serialized,
         });
-      } else if (msg.type === 'cypher_leave' && room) {
+      } else if (msg.type === 'cypher_leave') {
+        if (!isUserInRoom(room, uid)) return;
         removeParticipantFromCypher(room, uid);
-      } else if (msg.type === 'cypher_signal' && room && msg.targetUserId && msg.signal) {
-        broadcastToUsers([Number(msg.targetUserId)], {
+      } else if (msg.type === 'cypher_signal') {
+        if (!checkQuota(`sig:${uid}`, 60, 5000)) return;
+        const targetId = parsePositiveInt(msg.targetUserId);
+        if (!targetId || targetId === uid) return;
+        if (!isUserInRoom(room, uid) || !isUserInRoom(room, targetId)) {
+          ws.send(JSON.stringify({ type: 'cypher_error', roomId: room.id, error: 'No autorizado para enviar señal en esta sala.' }));
+          return;
+        }
+        if (!msg.signal || typeof msg.signal !== 'object') return;
+        broadcastToUsers([targetId], {
           type: 'cypher_signal',
           roomId: room.id,
           fromUserId: uid,
           fromUser: ws.userMeta,
           signal: msg.signal,
         });
-      } else if (msg.type === 'cypher_chat' && room) {
+      } else if (msg.type === 'cypher_chat') {
+        if (!isUserInRoom(room, uid)) {
+          ws.send(JSON.stringify({ type: 'cypher_error', roomId: room.id, error: 'Únete a la sala antes de comentar.' }));
+          return;
+        }
+        if (!checkQuota(`chat:${uid}`, 10, 10_000)) {
+          ws.send(JSON.stringify({ type: 'cypher_error', roomId: room.id, error: 'Estás enviando mensajes demasiado rápido.' }));
+          return;
+        }
         const cleanText = String(msg.text || '').trim().slice(0, 400);
         if (!cleanText) return;
         broadcastToUsers(getRoomParticipantIds(room), {
@@ -195,8 +325,9 @@ wss.on('connection', async (ws, req) => {
             created_at: Date.now(),
           },
         });
-      } else if (msg.type === 'cypher_request_mic' && room) {
-        if (Number(room.hostId) === uid) return;
+      } else if (msg.type === 'cypher_request_mic') {
+        if (Number(room.hostId) === uid || !room.viewers.has(uid) || room.guests.has(uid)) return;
+        if (!checkQuota(`mic:${uid}`, 5, 15_000)) return;
         room.micRequests.set(uid, ws.userMeta);
         broadcastToUsers(getRoomParticipantIds(room), {
           type: 'cypher_mic_requested',
@@ -204,8 +335,12 @@ wss.on('connection', async (ws, req) => {
           user: ws.userMeta,
           room: serializeCypherRoom(room),
         });
-      } else if (msg.type === 'cypher_grant_mic' && room && Number(room.hostId) === uid && msg.targetUserId) {
-        const targetId = Number(msg.targetUserId);
+      } else if (msg.type === 'cypher_grant_mic') {
+        const targetId = parsePositiveInt(msg.targetUserId);
+        if (Number(room.hostId) !== uid || !targetId || !room.viewers.has(targetId)) {
+          ws.send(JSON.stringify({ type: 'cypher_error', roomId: room.id, error: 'No autorizado para otorgar micrófono.' }));
+          return;
+        }
         room.micRequests.delete(targetId);
         room.guests.add(targetId);
         broadcastToUsers(getRoomParticipantIds(room), {
@@ -214,18 +349,21 @@ wss.on('connection', async (ws, req) => {
           targetUserId: targetId,
           room: serializeCypherRoom(room),
         });
-      } else if (msg.type === 'cypher_revoke_mic' && room && msg.targetUserId) {
-        const targetId = Number(msg.targetUserId);
-        if (Number(room.hostId) === uid || targetId === uid) {
-          room.micRequests.delete(targetId);
-          room.guests.delete(targetId);
-          broadcastToUsers(getRoomParticipantIds(room), {
-            type: 'cypher_mic_revoked',
-            roomId: room.id,
-            targetUserId: targetId,
-            room: serializeCypherRoom(room),
-          });
+      } else if (msg.type === 'cypher_revoke_mic') {
+        const targetId = parsePositiveInt(msg.targetUserId);
+        if (!targetId || !isUserInRoom(room, uid)) return;
+        if (Number(room.hostId) !== uid && targetId !== uid) {
+          ws.send(JSON.stringify({ type: 'cypher_error', roomId: room.id, error: 'No autorizado para revocar micrófono.' }));
+          return;
         }
+        room.micRequests.delete(targetId);
+        room.guests.delete(targetId);
+        broadcastToUsers(getRoomParticipantIds(room), {
+          type: 'cypher_mic_revoked',
+          roomId: room.id,
+          targetUserId: targetId,
+          room: serializeCypherRoom(room),
+        });
       }
     });
 
@@ -282,7 +420,30 @@ if (fs.existsSync(distDir)) {
   });
 }
 
-startNewsScheduler(broadcastAll);
+// Structured error handler (no stack traces leaked to clients)
+app.use((err, _req, res, _next) => {
+  if (err instanceof UploadValidationError) {
+    return res.status(err.status || 400).json({ error: err.message });
+  }
+  if (err instanceof multer.MulterError) {
+    if (err.code === 'LIMIT_FILE_SIZE') {
+      return res.status(413).json({ error: 'El archivo excede el tamaño máximo permitido.' });
+    }
+    return res.status(400).json({ error: `Error al subir archivo: ${err.code}` });
+  }
+  if (err?.type === 'entity.too.large') {
+    return res.status(413).json({ error: 'La solicitud excede el límite permitido.' });
+  }
+  if (err?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'JSON inválido.' });
+  }
+  console.error('Unhandled server error:', err);
+  return res.status(500).json({ error: 'Error interno del servidor.' });
+});
+
+if (process.env.DISABLE_NEWS_SCHEDULER !== 'true') {
+  startNewsScheduler(broadcastAll);
+}
 
 server.on('error', (err) => {
   if (err.code === 'EADDRINUSE') {

@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { dbAll, dbGet, dbRun } from '../db.js';
 import { requireAuth, sanitizeUser, verifyPassword } from '../auth.js';
-import { inferMediaType, mediaUpload, storeUploadedFile } from '../upload.js';
+import { inferMediaType, mediaUpload, storeUploadedFile, UploadValidationError } from '../upload.js';
+import { sanitizeSafeUrl } from '../security.js';
 import { enrichStoriesReels } from './posts.js';
 import { sanitizeAboutDetails } from '../../shared/authRules.js';
 
@@ -143,6 +144,18 @@ router.put('/me', requireAuth, async (req, res) => {
     } = req.body || {};
 
     const current = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
+    if (avatar_url !== undefined) {
+      const checkAvatar = sanitizeSafeUrl(avatar_url, { allowRelative: true, allowHttp: false });
+      if (!checkAvatar.ok && !String(avatar_url).startsWith('data:image/svg+xml')) {
+        return res.status(400).json({ error: `Avatar URL inválida: ${checkAvatar.error}` });
+      }
+    }
+    if (cover_url !== undefined) {
+      const checkCover = sanitizeSafeUrl(cover_url, { allowRelative: true, allowHttp: false });
+      if (!checkCover.ok && !String(cover_url).startsWith('data:image/svg+xml')) {
+        return res.status(400).json({ error: `Portada URL inválida: ${checkCover.error}` });
+      }
+    }
     const nextThemeJson = wall_theme ? JSON.stringify(wall_theme) : current.wall_theme_json;
     const nextAboutJson = about_details !== undefined
       ? JSON.stringify(sanitizeAboutDetails(about_details))
@@ -175,7 +188,7 @@ router.put('/me', requireAuth, async (req, res) => {
     );
 
     const updated = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
-    res.json({ user: sanitizeUser(updated) });
+    res.json({ user: sanitizeUser(updated, { includePrivateDetails: true }) });
   } catch (err) {
     console.error('PUT /users/me error:', err);
     res.status(500).json({ error: 'Error al actualizar perfil' });
@@ -227,38 +240,47 @@ router.post('/me/delete-account', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/me/upload-avatar', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/me/upload-avatar', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Archivo requerido' });
-    const url = await storeUploadedFile(req.file, 'media');
+    const url = await storeUploadedFile(req.file, 'media', { allowedMediaTypes: ['image', 'gif'] });
     await dbRun('UPDATE users SET avatar_url = ? WHERE id = ?', url, req.user.id);
     const updated = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
-    res.json({ url, user: sanitizeUser(updated) });
+    res.json({ url, user: sanitizeUser(updated, { includePrivateDetails: true }) });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /users/me/upload-avatar error:', err);
     res.status(500).json({ error: 'Error al subir avatar' });
   }
 });
 
-router.post('/me/upload-cover', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/me/upload-cover', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     if (!req.file) return res.status(400).json({ error: 'Archivo requerido' });
-    const url = await storeUploadedFile(req.file, 'media');
-    const coverType = inferMediaType(req.file.mimetype, req.file.originalname);
+    const url = await storeUploadedFile(req.file, 'media', { allowedMediaTypes: ['image', 'gif', 'video'] });
+    const coverType = req.file.detectedMediaType || inferMediaType(req.file.mimetype, req.file.originalname);
     const normalizedType = coverType === 'video' ? 'video' : coverType === 'gif' ? 'gif' : 'image';
     await dbRun('UPDATE users SET cover_url = ?, cover_type = ? WHERE id = ?', url, normalizedType, req.user.id);
     const updated = await dbGet('SELECT * FROM users WHERE id = ?', req.user.id);
-    res.json({ url, cover_type: normalizedType, user: sanitizeUser(updated) });
+    res.json({ url, cover_type: normalizedType, user: sanitizeUser(updated, { includePrivateDetails: true }) });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /users/me/upload-cover error:', err);
     res.status(500).json({ error: 'Error al subir portada' });
   }
 });
 
-router.post('/me/tracks', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/me/tracks', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     const { title, artist, bpm, audio_url } = req.body || {};
-    const finalUrl = req.file ? await storeUploadedFile(req.file, 'media') : (audio_url || '').trim();
+    let finalUrl = '';
+    if (req.file) {
+      finalUrl = await storeUploadedFile(req.file, 'media', { allowedMediaTypes: ['audio'] });
+    } else if (String(audio_url || '').trim()) {
+      const safe = sanitizeSafeUrl(audio_url, { allowRelative: true, allowHttp: false });
+      if (!safe.ok) return res.status(400).json({ error: `URL de audio inválida: ${safe.error}` });
+      finalUrl = safe.url;
+    }
     if (!finalUrl) return res.status(400).json({ error: 'Sube un audio o ingresa una URL' });
 
     const info = await dbRun(
@@ -277,6 +299,7 @@ router.post('/me/tracks', requireAuth, mediaUpload.single('file'), async (req, r
     const track = await dbGet('SELECT * FROM user_tracks WHERE id = ?', info.lastInsertRowid);
     res.status(201).json({ track });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /users/me/tracks error:', err);
     res.status(500).json({ error: 'Error al guardar track' });
   }
@@ -292,13 +315,20 @@ router.delete('/me/tracks/:trackId', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/me/gallery', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/me/gallery', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     const { caption, media_url, media_type, visibility = 'public' } = req.body || {};
-    const finalUrl = req.file ? await storeUploadedFile(req.file, 'media') : (media_url || '').trim();
+    let finalUrl = '';
+    if (req.file) {
+      finalUrl = await storeUploadedFile(req.file, 'media', { allowedMediaTypes: ['image', 'gif', 'video'] });
+    } else if (String(media_url || '').trim()) {
+      const safe = sanitizeSafeUrl(media_url, { allowRelative: true, allowHttp: false });
+      if (!safe.ok) return res.status(400).json({ error: `URL multimedia inválida: ${safe.error}` });
+      finalUrl = safe.url;
+    }
     if (!finalUrl) return res.status(400).json({ error: 'Archivo o URL requerida' });
 
-    const inferred = req.file ? inferMediaType(req.file.mimetype, req.file.originalname) : (media_type || 'image');
+    const inferred = req.file ? (req.file.detectedMediaType || inferMediaType(req.file.mimetype, req.file.originalname)) : (media_type || 'image');
     const finalType = inferred === 'video' ? 'video' : 'image';
     const cleanVis = VALID_VISIBILITIES.includes(visibility) ? visibility : 'public';
 
@@ -318,6 +348,7 @@ router.post('/me/gallery', requireAuth, mediaUpload.single('file'), async (req, 
     const item = await dbGet('SELECT * FROM gallery_items WHERE id = ?', info.lastInsertRowid);
     res.status(201).json({ item });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /users/me/gallery error:', err);
     res.status(500).json({ error: 'Error al subir a galería' });
   }

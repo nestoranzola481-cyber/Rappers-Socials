@@ -9,11 +9,14 @@ import { ensureDemoBeats } from './beatGenerator.js';
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const DATA_DIR = process.env.DATA_DIR || path.join(__dirname, 'data');
 export const UPLOADS_DIR = process.env.UPLOADS_DIR || path.join(__dirname, 'uploads');
+export const PRIVATE_UPLOADS_DIR = process.env.PRIVATE_UPLOADS_DIR || path.join(DATA_DIR, 'private_uploads');
 
 fs.mkdirSync(DATA_DIR, { recursive: true });
 fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 fs.mkdirSync(path.join(UPLOADS_DIR, 'media'), { recursive: true });
 fs.mkdirSync(path.join(UPLOADS_DIR, 'fonts'), { recursive: true });
+fs.mkdirSync(PRIVATE_UPLOADS_DIR, { recursive: true });
+fs.mkdirSync(path.join(PRIVATE_UPLOADS_DIR, 'chat'), { recursive: true });
 ensureDemoBeats(UPLOADS_DIR);
 
 const tursoUrl = (process.env.TURSO_DATABASE_URL || '').trim();
@@ -338,6 +341,7 @@ export async function initDatabase() {
       user_id INTEGER NOT NULL REFERENCES users(id) ON DELETE CASCADE,
       email TEXT NOT NULL,
       code TEXT NOT NULL,
+      attempts INTEGER DEFAULT 0,
       expires_at INTEGER NOT NULL,
       used INTEGER DEFAULT 0,
       created_at INTEGER NOT NULL
@@ -353,6 +357,7 @@ export async function initDatabase() {
     "ALTER TABLE post_comments ADD COLUMN edited_at INTEGER DEFAULT NULL",
     "ALTER TABLE users ADD COLUMN is_active INTEGER DEFAULT 1",
     "ALTER TABLE users ADD COLUMN about_details_json TEXT DEFAULT ''",
+    "ALTER TABLE password_resets ADD COLUMN attempts INTEGER DEFAULT 0",
   ]) {
     try {
       await dbExec(stmt);

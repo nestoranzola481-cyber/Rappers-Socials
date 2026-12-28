@@ -1,10 +1,83 @@
+import fs from 'node:fs';
+import path from 'node:path';
 import { Router } from 'express';
-import { dbAll, dbGet, dbRun } from '../db.js';
-import { requireAuth } from '../auth.js';
-import { fontUpload, inferMediaType, mediaUpload, storeUploadedFile } from '../upload.js';
+import { dbAll, dbGet, dbRun, PRIVATE_UPLOADS_DIR } from '../db.js';
+import { getUserByToken, requireAuth } from '../auth.js';
+import {
+  chatMediaUpload,
+  fontUpload,
+  inferMediaType,
+  storePrivateChatFile,
+  storeUploadedFile,
+  UploadValidationError,
+} from '../upload.js';
+import {
+  isSafeAttachmentFilename,
+  parsePositiveInt,
+  sanitizeSafeUrl,
+  signAttachmentPath,
+  verifyAttachmentSignature,
+} from '../security.js';
+
+const MAX_GROUP_MEMBERS = 50;
+
+function signMessage(msg) {
+  if (!msg) return msg;
+  return {
+    ...msg,
+    media_url: signAttachmentPath(msg.media_url),
+  };
+}
 
 export function createChatRouter(broadcastToUsers) {
   const router = Router();
+
+  // Protected private chat attachment download/streaming endpoint
+  router.get('/attachments/:convId/:filename', async (req, res) => {
+    try {
+      const convId = parsePositiveInt(req.params.convId);
+      const filename = String(req.params.filename || '');
+      if (!convId || !isSafeAttachmentFilename(filename)) {
+        return res.status(400).json({ error: 'Adjunto inválido' });
+      }
+
+      const hasValidSig = verifyAttachmentSignature(convId, filename, req.query.exp, req.query.sig);
+      if (!hasValidSig) {
+        const authHeader = req.headers.authorization || '';
+        const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : req.query.token;
+        const user = await getUserByToken(token);
+        if (!user) {
+          return res.status(401).json({ error: 'No autorizado' });
+        }
+        const isMember = await dbGet(
+          'SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?',
+          convId,
+          user.id
+        );
+        if (!isMember) {
+          return res.status(403).json({ error: 'No perteneces a esta conversación' });
+        }
+      }
+
+      const chatDir = path.resolve(PRIVATE_UPLOADS_DIR, 'chat');
+      const fullPath = path.resolve(chatDir, filename);
+      if (!fullPath.startsWith(chatDir + path.sep) || !fs.existsSync(fullPath)) {
+        return res.status(404).json({ error: 'Archivo no encontrado' });
+      }
+
+      res.setHeader('X-Content-Type-Options', 'nosniff');
+      res.setHeader('Cache-Control', 'private, max-age=300');
+      if (req.query.download === '1') {
+        res.setHeader('Content-Disposition', `attachment; filename="${filename}"`);
+      } else {
+        res.setHeader('Content-Disposition', 'inline');
+      }
+      res.sendFile(fullPath);
+    } catch (err) {
+      console.error('GET /chat/attachments error:', err);
+      res.status(500).json({ error: 'Error al leer adjunto' });
+    }
+  });
 
   router.get('/conversations', requireAuth, async (req, res) => {
     try {
@@ -54,9 +127,17 @@ export function createChatRouter(broadcastToUsers) {
 
   router.post('/conversations/direct', requireAuth, async (req, res) => {
     try {
-      const targetUserId = Number(req.body?.userId);
-      if (!targetUserId || targetUserId === req.user.id) {
+      const targetUserId = parsePositiveInt(req.body?.userId);
+      if (!targetUserId || targetUserId === Number(req.user.id)) {
         return res.status(400).json({ error: 'Usuario destino inválido' });
+      }
+
+      const targetUser = await dbGet(
+        'SELECT id FROM users WHERE id = ? AND COALESCE(is_active, 1) = 1 AND COALESCE(is_bot, 0) = 0',
+        targetUserId
+      );
+      if (!targetUser) {
+        return res.status(404).json({ error: 'Usuario no disponible para chat privado' });
       }
 
       const existing = await dbGet(
@@ -90,16 +171,42 @@ export function createChatRouter(broadcastToUsers) {
   router.post('/conversations/group', requireAuth, async (req, res) => {
     try {
       const { title, memberIds = [] } = req.body || {};
-      if (!title?.trim()) return res.status(400).json({ error: 'Título requerido' });
+      const cleanTitle = String(title || '').trim();
+      if (!cleanTitle) return res.status(400).json({ error: 'Título requerido' });
+      if (cleanTitle.length > 80) return res.status(400).json({ error: 'El título no puede superar 80 caracteres' });
+      if (!Array.isArray(memberIds)) return res.status(400).json({ error: 'Lista de miembros inválida' });
 
-      const now = Date.now();
-      const info = await dbRun("INSERT INTO conversations (type, title, created_at) VALUES ('group', ?, ?)", title.trim(), now);
-      const uniqueIds = new Set([req.user.id, ...memberIds.map(Number).filter(Boolean)]);
-      for (const uid of uniqueIds) {
-        await dbRun('INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)', info.lastInsertRowid, uid, now);
+      const requestedIds = [...new Set(memberIds.map(parsePositiveInt).filter((id) => id && id !== Number(req.user.id)))];
+      if (requestedIds.length + 1 > MAX_GROUP_MEMBERS) {
+        return res.status(400).json({ error: `Máximo ${MAX_GROUP_MEMBERS} miembros por sala grupal` });
       }
 
-      res.status(201).json({ conversationId: info.lastInsertRowid });
+      const validMemberIds = [Number(req.user.id)];
+      if (requestedIds.length > 0) {
+        const placeholders = requestedIds.map(() => '?').join(',');
+        const validRows = await dbAll(
+          `SELECT id FROM users WHERE id IN (${placeholders}) AND COALESCE(is_active, 1) = 1 AND COALESCE(is_bot, 0) = 0`,
+          ...requestedIds
+        );
+        for (const r of validRows) validMemberIds.push(Number(r.id));
+      }
+
+      const now = Date.now();
+      const info = await dbRun("INSERT INTO conversations (type, title, created_at) VALUES ('group', ?, ?)", cleanTitle, now);
+      for (const uid of validMemberIds) {
+        await dbRun(
+          'INSERT OR IGNORE INTO conversation_members (conversation_id, user_id, joined_at) VALUES (?, ?, ?)',
+          info.lastInsertRowid,
+          uid,
+          now
+        );
+      }
+
+      res.status(201).json({
+        conversationId: info.lastInsertRowid,
+        membersAdded: validMemberIds.length,
+        ignoredCount: Math.max(0, requestedIds.length - (validMemberIds.length - 1)),
+      });
     } catch (err) {
       console.error('POST /chat/conversations/group error:', err);
       res.status(500).json({ error: 'Error al crear sala grupal' });
@@ -108,12 +215,13 @@ export function createChatRouter(broadcastToUsers) {
 
   router.get('/conversations/:id/messages', requireAuth, async (req, res) => {
     try {
-      const convId = Number(req.params.id);
+      const convId = parsePositiveInt(req.params.id);
+      if (!convId) return res.status(400).json({ error: 'Conversación inválida' });
       const isMember = await dbGet('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?', convId, req.user.id);
       if (!isMember) return res.status(403).json({ error: 'No perteneces a esta conversación' });
 
       const q = (req.query.q || '').trim().toLowerCase();
-      const limit = Math.min(Number(req.query.limit) || 500, 2000);
+      const limit = Math.min(Math.max(Number(req.query.limit) || 500, 1), 2000);
 
       let rows = await dbAll(
         `
@@ -136,18 +244,22 @@ export function createChatRouter(broadcastToUsers) {
         );
       }
 
-      res.json({ messages: rows });
+      res.json({ messages: rows.map(signMessage) });
     } catch (err) {
       console.error('GET /chat/conversations/:id/messages error:', err);
       res.status(500).json({ error: 'Error al cargar mensajes' });
     }
   });
 
-  router.post('/conversations/:id/messages', requireAuth, mediaUpload.single('file'), async (req, res) => {
+  router.post('/conversations/:id/messages', requireAuth, chatMediaUpload.single('file'), async (req, res, next) => {
     try {
-      const convId = Number(req.params.id);
+      const convId = parsePositiveInt(req.params.id);
+      if (!convId) return res.status(400).json({ error: 'Conversación inválida' });
       const isMember = await dbGet('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?', convId, req.user.id);
-      if (!isMember) return res.status(403).json({ error: 'No perteneces a esta conversación' });
+      if (!isMember) {
+        if (req.file?.path) fs.promises.unlink(req.file.path).catch(() => {});
+        return res.status(403).json({ error: 'No perteneces a esta conversación' });
+      }
 
       const {
         content = '',
@@ -157,16 +269,29 @@ export function createChatRouter(broadcastToUsers) {
         font_color = '#f4f4f5',
       } = req.body || {};
 
-      const finalMediaUrl = req.file ? await storeUploadedFile(req.file, 'media') : media_url.trim();
-      const finalMediaType = req.file
-        ? inferMediaType(req.file.mimetype, req.file.originalname)
-        : finalMediaUrl
-          ? media_type || 'audio'
-          : 'none';
+      let finalMediaUrl = '';
+      let finalMediaType = 'none';
 
-      if (!content.trim() && !finalMediaUrl) {
+      if (req.file) {
+        finalMediaUrl = await storePrivateChatFile(req.file, convId);
+        finalMediaType = req.file.detectedMediaType || inferMediaType(req.file.mimetype, req.file.originalname);
+      } else if (String(media_url || '').trim()) {
+        const safeUrl = sanitizeSafeUrl(media_url, { allowRelative: true, allowHttp: false });
+        if (!safeUrl.ok) {
+          return res.status(400).json({ error: `URL multimedia rechazada: ${safeUrl.error}` });
+        }
+        finalMediaUrl = safeUrl.url;
+        const allowedTypes = ['image', 'video', 'audio'];
+        finalMediaType = allowedTypes.includes(media_type) ? media_type : 'audio';
+      }
+
+      const cleanContent = String(content || '').trim().slice(0, 4000);
+      if (!cleanContent && !finalMediaUrl) {
         return res.status(400).json({ error: 'Mensaje vacío' });
       }
+
+      const safeFontColor = /^#[0-9a-fA-F]{3,8}$/.test(String(font_color)) ? String(font_color) : '#f4f4f5';
+      const safeFontFamily = String(font_family || 'Space Grotesk').replace(/[;"'<>]/g, '').slice(0, 64) || 'Space Grotesk';
 
       const now = Date.now();
       const info = await dbRun(
@@ -176,21 +301,22 @@ export function createChatRouter(broadcastToUsers) {
       `,
         convId,
         req.user.id,
-        content.trim(),
+        cleanContent,
         finalMediaUrl,
         finalMediaType === 'gif' ? 'image' : finalMediaType,
-        font_family,
-        font_color,
+        safeFontFamily,
+        safeFontColor,
         now
       );
 
-      const msg = await dbGet(
+      const rawMsg = await dbGet(
         `
         SELECT m.*, u.username, u.display_name, u.avatar_url, u.is_verified
         FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?
       `,
         info.lastInsertRowid
       );
+      const msg = signMessage(rawMsg);
 
       const members = await dbAll('SELECT user_id FROM conversation_members WHERE conversation_id = ?', convId);
       const memberIds = members.map((m) => m.user_id);
@@ -201,7 +327,6 @@ export function createChatRouter(broadcastToUsers) {
         message: msg,
       });
 
-      // Store notification for direct messages
       const conv = await dbGet('SELECT type FROM conversations WHERE id = ?', convId);
       if (conv?.type === 'direct') {
         for (const uid of memberIds) {
@@ -214,7 +339,7 @@ export function createChatRouter(broadcastToUsers) {
               uid,
               req.user.id,
               `Mensaje nuevo de ${req.user.display_name}`,
-              content.trim().slice(0, 90) || `Envió un archivo (${finalMediaType})`,
+              cleanContent.slice(0, 90) || `Envió un archivo (${finalMediaType})`,
               convId,
               now
             );
@@ -224,6 +349,7 @@ export function createChatRouter(broadcastToUsers) {
 
       res.status(201).json({ message: msg });
     } catch (err) {
+      if (err instanceof UploadValidationError) return next(err);
       console.error('POST /chat/conversations/:id/messages error:', err);
       res.status(500).json({ error: 'Error al enviar mensaje' });
     }
@@ -231,9 +357,10 @@ export function createChatRouter(broadcastToUsers) {
 
   router.put('/conversations/:id/messages/:messageId', requireAuth, async (req, res) => {
     try {
-      const convId = Number(req.params.id);
-      const messageId = Number(req.params.messageId);
-      const content = String(req.body?.content || '').trim();
+      const convId = parsePositiveInt(req.params.id);
+      const messageId = parsePositiveInt(req.params.messageId);
+      if (!convId || !messageId) return res.status(400).json({ error: 'ID inválido' });
+      const content = String(req.body?.content || '').trim().slice(0, 4000);
 
       const existing = await dbGet(
         'SELECT * FROM messages WHERE id = ? AND conversation_id = ? AND sender_id = ?',
@@ -256,13 +383,14 @@ export function createChatRouter(broadcastToUsers) {
         req.user.id
       );
 
-      const updated = await dbGet(
+      const updatedRaw = await dbGet(
         `
         SELECT m.*, u.username, u.display_name, u.avatar_url, u.is_verified
         FROM messages m JOIN users u ON u.id = m.sender_id WHERE m.id = ?
       `,
         messageId
       );
+      const updated = signMessage(updatedRaw);
 
       const members = await dbAll('SELECT user_id FROM conversation_members WHERE conversation_id = ?', convId);
       broadcastToUsers(
@@ -283,8 +411,9 @@ export function createChatRouter(broadcastToUsers) {
 
   router.delete('/conversations/:id/messages/:messageId', requireAuth, async (req, res) => {
     try {
-      const convId = Number(req.params.id);
-      const messageId = Number(req.params.messageId);
+      const convId = parsePositiveInt(req.params.id);
+      const messageId = parsePositiveInt(req.params.messageId);
+      if (!convId || !messageId) return res.status(400).json({ error: 'ID inválido' });
 
       const existing = await dbGet(
         'SELECT id FROM messages WHERE id = ? AND conversation_id = ? AND sender_id = ?',
@@ -317,7 +446,8 @@ export function createChatRouter(broadcastToUsers) {
 
   router.get('/conversations/:id/export', requireAuth, async (req, res) => {
     try {
-      const convId = Number(req.params.id);
+      const convId = parsePositiveInt(req.params.id);
+      if (!convId) return res.status(400).json({ error: 'Conversación inválida' });
       const isMember = await dbGet('SELECT 1 FROM conversation_members WHERE conversation_id = ? AND user_id = ?', convId, req.user.id);
       if (!isMember) return res.status(403).json({ error: 'No autorizado' });
 
@@ -337,7 +467,7 @@ export function createChatRouter(broadcastToUsers) {
         exportedAt: new Date().toISOString(),
         conversation: conv,
         totalMessages: messages.length,
-        messages,
+        messages: messages.map(signMessage),
       });
     } catch (err) {
       console.error('GET /chat/conversations/:id/export error:', err);
@@ -362,15 +492,19 @@ export function createChatRouter(broadcastToUsers) {
       if (!name?.trim() || !source_url?.trim()) {
         return res.status(400).json({ error: 'Nombre y URL de fuente requeridos' });
       }
-      const family = (font_family || name).trim();
+      const safeUrl = sanitizeSafeUrl(source_url, { allowRelative: false, allowHttp: false });
+      if (!safeUrl.ok) {
+        return res.status(400).json({ error: `URL de fuente rechazada: ${safeUrl.error}` });
+      }
+      const family = String(font_family || name).replace(/[;"'<>]/g, '').trim().slice(0, 64);
       const info = await dbRun(
         `
         INSERT INTO custom_fonts (user_id, name, source_type, source_url, font_family, created_at)
         VALUES (?, ?, 'url', ?, ?, ?)
       `,
         req.user.id,
-        name.trim(),
-        source_url.trim(),
+        name.trim().slice(0, 64),
+        safeUrl.url,
         family,
         Date.now()
       );
@@ -383,10 +517,10 @@ export function createChatRouter(broadcastToUsers) {
     }
   });
 
-  router.post('/fonts/upload', requireAuth, fontUpload.single('file'), async (req, res) => {
+  router.post('/fonts/upload', requireAuth, fontUpload.single('file'), async (req, res, next) => {
     try {
       if (!req.file) return res.status(400).json({ error: 'Sube un archivo .ttf, .otf, .woff o .woff2' });
-      const rawName = (req.body?.name || req.file.originalname.replace(/\.[^.]+$/, '')).trim();
+      const rawName = (req.body?.name || req.file.originalname.replace(/\.[^.]+$/, '')).trim().slice(0, 64);
       const fontFamily = `Custom_${rawName.replace(/[^a-zA-Z0-9]/g, '_')}_${Date.now()}`;
       const sourceUrl = await storeUploadedFile(req.file, 'fonts');
 
@@ -405,6 +539,7 @@ export function createChatRouter(broadcastToUsers) {
       const font = await dbGet('SELECT * FROM custom_fonts WHERE id = ?', info.lastInsertRowid);
       res.status(201).json({ font });
     } catch (err) {
+      if (err instanceof UploadValidationError) return next(err);
       console.error('POST /chat/fonts/upload error:', err);
       res.status(500).json({ error: 'Error al subir fuente' });
     }

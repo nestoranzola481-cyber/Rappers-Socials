@@ -1,7 +1,8 @@
 import { Router } from 'express';
 import { dbAll, dbGet, dbRun } from '../db.js';
 import { requireAuth } from '../auth.js';
-import { inferMediaType, mediaUpload, storeUploadedFile } from '../upload.js';
+import { inferMediaType, mediaUpload, storeUploadedFile, UploadValidationError } from '../upload.js';
+import { sanitizeSafeUrl } from '../security.js';
 
 const router = Router();
 const VALID_VISIBILITIES = ['public', 'friends', 'private', 'hidden'];
@@ -136,7 +137,7 @@ router.get('/', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     const {
       content = '',
@@ -154,16 +155,24 @@ router.post('/', requireAuth, mediaUpload.single('file'), async (req, res) => {
     const isGroupOrPage = !!(group_id || page_id);
     const cleanVisibility = !isGroupOrPage && VALID_VISIBILITIES.includes(visibility) ? visibility : 'public';
 
-    const finalMediaUrl = req.file ? await storeUploadedFile(req.file, 'media') : media_url.trim();
-    const finalMediaType = req.file
-      ? inferMediaType(req.file.mimetype, req.file.originalname)
-      : finalMediaUrl
-        ? media_type || 'image'
-        : 'none';
+    let finalMediaUrl = '';
+    let finalMediaType = 'none';
+    if (req.file) {
+      finalMediaUrl = await storeUploadedFile(req.file, 'media');
+      finalMediaType = req.file.detectedMediaType || inferMediaType(req.file.mimetype, req.file.originalname);
+    } else if (String(media_url || '').trim()) {
+      const safeMedia = sanitizeSafeUrl(media_url, { allowRelative: true, allowHttp: false });
+      if (!safeMedia.ok) return res.status(400).json({ error: `URL multimedia inválida: ${safeMedia.error}` });
+      finalMediaUrl = safeMedia.url;
+      finalMediaType = ['image', 'gif', 'video', 'audio'].includes(media_type) ? media_type : 'image';
+    }
 
-    const cleanLink = link_url.trim();
+    let cleanLink = '';
     let linkDomain = '';
-    if (cleanLink) {
+    if (String(link_url || '').trim()) {
+      const safeLink = sanitizeSafeUrl(link_url, { allowRelative: false, allowHttp: true });
+      if (!safeLink.ok) return res.status(400).json({ error: `Enlace inválido: ${safeLink.error}` });
+      cleanLink = safeLink.url;
       try {
         linkDomain = new URL(cleanLink).hostname.replace(/^www\./, '');
       } catch {
@@ -228,6 +237,7 @@ router.post('/', requireAuth, mediaUpload.single('file'), async (req, res) => {
     const enriched = await enrichPosts([created], req.user.id);
     res.status(201).json({ post: enriched[0] });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /posts error:', err);
     res.status(500).json({ error: 'Error al publicar' });
   }
@@ -395,7 +405,7 @@ router.get('/stories-reels', requireAuth, async (req, res) => {
   }
 });
 
-router.post('/stories-reels', requireAuth, mediaUpload.single('file'), async (req, res) => {
+router.post('/stories-reels', requireAuth, mediaUpload.single('file'), async (req, res, next) => {
   try {
     const {
       kind = 'reel',
@@ -405,10 +415,17 @@ router.post('/stories-reels', requireAuth, mediaUpload.single('file'), async (re
       media_type = 'image',
       visibility = 'public',
     } = req.body || {};
-    const finalUrl = req.file ? await storeUploadedFile(req.file, 'media') : media_url.trim();
+    let finalUrl = '';
+    if (req.file) {
+      finalUrl = await storeUploadedFile(req.file, 'media', { allowedMediaTypes: ['image', 'gif', 'video'] });
+    } else if (String(media_url || '').trim()) {
+      const safe = sanitizeSafeUrl(media_url, { allowRelative: true, allowHttp: false });
+      if (!safe.ok) return res.status(400).json({ error: `URL multimedia inválida: ${safe.error}` });
+      finalUrl = safe.url;
+    }
     if (!finalUrl) return res.status(400).json({ error: 'Sube una imagen o video para tu Story/Reel' });
 
-    const inferred = req.file ? inferMediaType(req.file.mimetype, req.file.originalname) : media_type;
+    const inferred = req.file ? (req.file.detectedMediaType || inferMediaType(req.file.mimetype, req.file.originalname)) : media_type;
     const finalType = inferred === 'video' ? 'video' : 'image';
     const cleanVisibility = VALID_VISIBILITIES.includes(visibility) ? visibility : 'public';
 
@@ -438,6 +455,7 @@ router.post('/stories-reels', requireAuth, mediaUpload.single('file'), async (re
     const [item] = await enrichStoriesReels([row]);
     res.status(201).json({ item });
   } catch (err) {
+    if (err instanceof UploadValidationError) return next(err);
     console.error('POST /posts/stories-reels error:', err);
     res.status(500).json({ error: 'Error al subir story/reel' });
   }

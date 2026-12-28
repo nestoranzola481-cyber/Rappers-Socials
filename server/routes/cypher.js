@@ -13,8 +13,8 @@ export function createCypherRouter({ cypherRooms, serializeCypherRoom, broadcast
   });
 
   router.post('/rooms', requireAuth, (req, res) => {
-    const title = String(req.body?.title || '').trim() || `Cypher Social de ${req.user.display_name}`;
-    const topic = String(req.body?.topic || '').trim() || 'Freestyle & Entrevista en Vivo';
+    const title = (String(req.body?.title || '').trim() || `Cypher Social de ${req.user.display_name}`).slice(0, 100);
+    const topic = (String(req.body?.topic || '').trim() || 'Freestyle & Entrevista en Vivo').slice(0, 100);
     const mode = req.body?.mode === 'interview' ? 'interview' : 'cypher';
 
     // Close any previous open live room by the same host so there are no ghost rooms

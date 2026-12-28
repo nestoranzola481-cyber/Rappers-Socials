@@ -3,11 +3,18 @@ import { Router } from 'express';
 import { dbGet, dbRun } from '../db.js';
 import {
   createSession,
+  dummyVerifyPassword,
   hashPassword,
   requireAuth,
   sanitizeUser,
   verifyPassword,
 } from '../auth.js';
+import {
+  createRateLimiter,
+  getClientIp,
+  hashResetCode,
+  verifyResetCode,
+} from '../security.js';
 import {
   isValidEmail,
   isValidPhone,
@@ -20,6 +27,53 @@ import {
 
 const NORMALIZED_PHONE_SQL =
   "replace(replace(replace(replace(replace(COALESCE(phone,''),' ',''),'-',''),'(',''),')',''),'.','')";
+
+const MAX_RESET_ATTEMPTS = 5;
+const RESET_COOLDOWN_MS = 60 * 1000;
+
+const registerLimiter = createRateLimiter({
+  windowMs: 60 * 60 * 1000,
+  max: 15,
+  message: 'Demasiados intentos de registro desde esta red. Intenta más tarde.',
+});
+
+const loginIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Demasiados intentos de inicio de sesión. Espera unos minutos.',
+});
+
+const loginIdLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 10,
+  keyFn: (req) => `${getClientIp(req)}:${normalizeUsernameInput(req.body?.identifier || '').slice(0, 64)}`,
+  message: 'Demasiados intentos para esta cuenta. Espera unos minutos.',
+});
+
+const oauthLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 20,
+  message: 'Demasiados intentos de autenticación externa. Espera unos minutos.',
+});
+
+const forgotIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  message: 'Demasiadas solicitudes de recuperación. Espera unos minutos.',
+});
+
+const forgotEmailLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 3,
+  keyFn: (req) => `forgot:${String(req.body?.email || '').trim().toLowerCase().slice(0, 120)}`,
+  message: 'Ya enviamos varias solicitudes para este correo. Espera 15 minutos.',
+});
+
+const resetIpLimiter = createRateLimiter({
+  windowMs: 15 * 60 * 1000,
+  max: 12,
+  message: 'Demasiados intentos de verificación de código. Espera unos minutos.',
+});
 
 const router = Router();
 
@@ -35,7 +89,7 @@ async function joinGlobalCypher(userId) {
   }
 }
 
-router.post('/register', async (req, res) => {
+router.post('/register', registerLimiter, async (req, res) => {
   try {
     const { username, email, phone, password, display_name, mc_alias, location } = req.body || {};
 
@@ -120,14 +174,14 @@ router.post('/register', async (req, res) => {
     const token = await createSession(userId);
     const user = await dbGet('SELECT * FROM users WHERE id = ?', userId);
 
-    res.status(201).json({ token, user: sanitizeUser(user) });
+    res.status(201).json({ token, user: sanitizeUser(user, { includePrivateDetails: true }) });
   } catch (err) {
     console.error('POST /auth/register error:', err);
     res.status(500).json({ error: 'Error al registrar usuario' });
   }
 });
 
-router.post('/login', async (req, res) => {
+router.post('/login', loginIpLimiter, loginIdLimiter, async (req, res) => {
   try {
     const { identifier, password, reactivate } = req.body || {};
     const idClean = normalizeUsernameInput(identifier);
@@ -151,25 +205,24 @@ router.post('/login', async (req, res) => {
       idPhone
     );
 
-    if (!user) {
-      return res.status(404).json({
-        code: 'USER_NOT_FOUND',
-        error: 'El usuario, correo o teléfono ingresado no existe. Verifica que esté bien escrito o corrígelo.',
+    const invalidCredentials = () =>
+      res.status(401).json({
+        code: 'INVALID_CREDENTIALS',
+        error: 'Credenciales inválidas. Verifica tu usuario, correo o teléfono y contraseña.',
       });
+
+    if (!user) {
+      dummyVerifyPassword(password);
+      return invalidCredentials();
     }
 
     if (!user.password_hash) {
-      return res.status(401).json({
-        code: 'OAUTH_ONLY',
-        error: 'Esta cuenta se inició con Google, Spotify o Apple. Usa ese botón o recupera tu clave para asignarle una contraseña.',
-      });
+      dummyVerifyPassword(password);
+      return invalidCredentials();
     }
 
     if (!verifyPassword(password, user.password_hash)) {
-      return res.status(401).json({
-        code: 'WRONG_PASSWORD',
-        error: 'Contraseña incorrecta. Verifica mayúsculas, minúsculas y signos.',
-      });
+      return invalidCredentials();
     }
 
     if (Number(user.is_active ?? 1) === 0) {
@@ -186,14 +239,14 @@ router.post('/login', async (req, res) => {
 
     await joinGlobalCypher(user.id);
     const token = await createSession(user.id);
-    res.json({ token, user: sanitizeUser(user) });
+    res.json({ token, user: sanitizeUser(user, { includePrivateDetails: true }) });
   } catch (err) {
     console.error('POST /auth/login error:', err);
     res.status(500).json({ error: 'Error al iniciar sesión' });
   }
 });
 
-router.post('/oauth', async (req, res) => {
+router.post('/oauth', oauthLimiter, async (req, res) => {
   try {
     const { provider, email, displayName, username } = req.body || {};
     const allowedProviders = ['google', 'spotify', 'apple'];
@@ -258,14 +311,14 @@ router.post('/oauth', async (req, res) => {
 
     await joinGlobalCypher(user.id);
     const token = await createSession(user.id);
-    res.json({ token, user: sanitizeUser(user) });
+    res.json({ token, user: sanitizeUser(user, { includePrivateDetails: true }) });
   } catch (err) {
     console.error('POST /auth/oauth error:', err);
     res.status(500).json({ error: 'Error al autenticar con proveedor' });
   }
 });
 
-router.post('/forgot-password', async (req, res) => {
+router.post('/forgot-password', forgotIpLimiter, forgotEmailLimiter, async (req, res) => {
   try {
     const email = (req.body?.email || '').trim().toLowerCase();
     if (!email || !email.includes('@')) {
@@ -303,16 +356,30 @@ router.post('/forgot-password', async (req, res) => {
       });
     }
 
-    const code = String(crypto.randomInt(100000, 999999));
     const now = Date.now();
+    const recentReset = await dbGet(
+      'SELECT created_at FROM password_resets WHERE user_id = ? AND created_at > ? ORDER BY created_at DESC LIMIT 1',
+      user.id,
+      now - RESET_COOLDOWN_MS
+    );
+    if (recentReset) {
+      return res.json({
+        ok: true,
+        emailConfigured: true,
+        message: 'Si ese correo está registrado, enviamos tu @usuario y un código de 6 dígitos (válido por 15 min).',
+      });
+    }
+
+    const code = String(crypto.randomInt(100000, 999999));
+    const hashedCode = hashResetCode(code);
     const expiresAt = now + 15 * 60 * 1000;
 
     await dbRun('DELETE FROM password_resets WHERE user_id = ? AND used = 0', user.id);
     await dbRun(
-      'INSERT INTO password_resets (user_id, email, code, expires_at, used, created_at) VALUES (?, ?, ?, ?, 0, ?)',
+      'INSERT INTO password_resets (user_id, email, code, attempts, expires_at, used, created_at) VALUES (?, ?, ?, 0, ?, 0, ?)',
       user.id,
       email,
-      code,
+      hashedCode,
       expiresAt,
       now
     );
@@ -408,16 +475,16 @@ router.post('/forgot-password', async (req, res) => {
   }
 });
 
-router.post('/reset-password', async (req, res) => {
+router.post('/reset-password', resetIpLimiter, async (req, res) => {
   try {
     const email = (req.body?.email || '').trim().toLowerCase();
-    const code = (req.body?.code || '').trim();
+    const code = String(req.body?.code || '').trim();
     const newPassword = String(req.body?.newPassword || '');
 
     const pwdCheck = validatePassword(newPassword);
-    if (!email || !code || !pwdCheck.valid) {
+    if (!email || !/^\d{6}$/.test(code) || !pwdCheck.valid) {
       return res.status(400).json({
-        error: !email || !code
+        error: !email || !/^\d{6}$/.test(code)
           ? 'Ingresa tu correo y el código de 6 dígitos.'
           : pwdCheck.error,
       });
@@ -426,11 +493,10 @@ router.post('/reset-password', async (req, res) => {
     const row = await dbGet(
       `
       SELECT * FROM password_resets
-      WHERE lower(email) = ? AND code = ? AND used = 0 AND expires_at > ?
+      WHERE lower(email) = ? AND used = 0 AND expires_at > ?
       ORDER BY created_at DESC LIMIT 1
     `,
       email,
-      code,
       Date.now()
     );
 
@@ -438,13 +504,30 @@ router.post('/reset-password', async (req, res) => {
       return res.status(400).json({ error: 'Código inválido o expirado. Solicita uno nuevo.' });
     }
 
+    const currentAttempts = Number(row.attempts || 0);
+    if (currentAttempts >= MAX_RESET_ATTEMPTS) {
+      await dbRun('UPDATE password_resets SET used = 1 WHERE id = ?', row.id);
+      return res.status(429).json({ error: 'Demasiados intentos fallidos. Solicita un nuevo código.' });
+    }
+
+    if (!verifyResetCode(code, row.code)) {
+      const nextAttempts = currentAttempts + 1;
+      if (nextAttempts >= MAX_RESET_ATTEMPTS) {
+        await dbRun('UPDATE password_resets SET attempts = ?, used = 1 WHERE id = ?', nextAttempts, row.id);
+        console.warn(`[security] password_reset locked after ${nextAttempts} failed attempts (user_id=${row.user_id})`);
+        return res.status(429).json({ error: 'Demasiados intentos fallidos. Solicita un nuevo código.' });
+      }
+      await dbRun('UPDATE password_resets SET attempts = ? WHERE id = ?', nextAttempts, row.id);
+      return res.status(400).json({ error: 'Código inválido o expirado. Solicita uno nuevo.' });
+    }
+
     await dbRun('UPDATE users SET password_hash = ? WHERE id = ?', hashPassword(newPassword), row.user_id);
-    await dbRun('UPDATE password_resets SET used = 1 WHERE id = ?', row.id);
+    await dbRun('UPDATE password_resets SET used = 1 WHERE user_id = ?', row.user_id);
     await dbRun('DELETE FROM sessions WHERE user_id = ?', row.user_id);
 
     const user = await dbGet('SELECT * FROM users WHERE id = ?', row.user_id);
     const token = await createSession(row.user_id);
-    res.json({ ok: true, token, user: sanitizeUser(user) });
+    res.json({ ok: true, token, user: sanitizeUser(user, { includePrivateDetails: true }) });
   } catch (err) {
     console.error('POST /auth/reset-password error:', err);
     res.status(500).json({ error: 'Error al restablecer la contraseña' });
