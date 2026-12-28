@@ -40,7 +40,7 @@ Tu backend sube automáticamente **fotos, GIF, videos, MP3/WAV y fuentes** a **C
 
 ## Parte 3 — Publicarla en Internet con URL HTTPS Gratis (sin dominio)
 
-Ya tienes [Dockerfile](Dockerfile) listo en el repo (`nestoranzola481-cyber/Rapers-Socials`).
+Ya tienes [Dockerfile](Dockerfile) listo en el repo (`nestoranzola481-cyber/Rappers-Socials`).
 
 ### Opción A: Blitz.cloud (Docker gratis, sin tarjeta)
 1. Crea cuenta en [blitz.cloud](https://blitz.cloud).
