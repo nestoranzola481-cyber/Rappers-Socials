@@ -8,7 +8,7 @@
   "homepage": "https://rapperssocials.prod.page",
   "repository": {
     "type": "git",
-    "url": "https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS.git"
+    "url": "https://github.com/nestoranzola481-cyber/Rappers-Socials.git"
   },
   "scripts": {
     "dev": "node server/index.js",

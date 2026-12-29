@@ -11,12 +11,12 @@ Este repositorio ya cumple con la estructura estándar para distribución de có
 ## 1. Orion Store (más rápido)
 1. **Desde la app Orion Store en Android:**
    - Abre la sección de envío comunitario (**App Submission**).
-   - Pega la URL del repositorio: `https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS`
+   - Pega la URL del repositorio: `https://github.com/nestoranzola481-cyber/Rappers-Socials`
    - Orion detectará automáticamente el último Release firmado (`.apk`).
 2. **Desde GitHub (`Orion-Data`):**
    - Ve a https://github.com/RookieEnough/Orion-Data/issues/new/choose
    - Elige la plantilla **App Submission** e indica:
-     - Repo: `https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS`
+     - Repo: `https://github.com/nestoranzola481-cyber/Rappers-Socials`
      - Package ID: `com.rapperssocials.app`
      - Categoría: Social / Music
 
@@ -24,7 +24,7 @@ Este repositorio ya cumple con la estructura estándar para distribución de có
 
 ## 2. Obtainium (instalación directa desde GitHub Releases)
 - Abre **Obtainium** en Android → **Añadir App** → URL:
-  `https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS`
+  `https://github.com/nestoranzola481-cyber/Rappers-Socials`
 - Automáticamente descargará `rappers-socials-v*-release.apk` y avisará cuando subas un nuevo tag `v*`.
 
 ---
@@ -49,16 +49,16 @@ Categories:
   - Multimedia
 License: MIT
 AuthorName: Rappers Socials
-SourceCode: https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS
-IssueTracker: https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS/issues
-Changelog: https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS/releases
+SourceCode: https://github.com/nestoranzola481-cyber/Rappers-Socials
+IssueTracker: https://github.com/nestoranzola481-cyber/Rappers-Socials/issues
+Changelog: https://github.com/nestoranzola481-cyber/Rappers-Socials/releases
 
 AutoName: Rappers Socials
 AntiFeatures:
   NonFreeNet: Conecta con la red social alojada en https://rapperssocials.prod.page.
 
 RepoType: git
-Repo: https://github.com/nestoranzola481-cyber/RAPPERS-SOCIALS.git
+Repo: https://github.com/nestoranzola481-cyber/Rappers-Socials.git
 
 Builds:
   - versionName: 1.0.1
