@@ -1,28 +1,29 @@
-/node_modules/
-/dist/
-/android/
-/ios/
-__pycache__/
-*.pyc
-.env
-.env.local
-.env.*.local
 
-# Database & user uploads (keep local data private)
-server/data/*.db
-server/data/*.db-wal
-server/data/*.db-shm
-server/data/backups/
-server/uploads/media/*
-server/uploads/fonts/*
-!server/uploads/media/.gitkeep
 !server/uploads/fonts/.gitkeep
-
+!server/uploads/media/.gitkeep
+# Database & user uploads (keep local data private)
+# OS / logs
 # Signing keys (NEVER commit!)
 *.jks
 *.keystore
-key.properties
-
-# OS / logs
-.DS_Store
 *.log
+*.pyc
+.DS_Store
+.env
+.env.*.local
+.env.local
+/android/
+/dist/
+/ios/
+/node_modules/
+DEPLOY_FREE_GUIDE.md
+STORE_SUBMISSION.md
+__pycache__/
+key.properties
+render.yaml
+server/data/*.db
+server/data/*.db-shm
+server/data/*.db-wal
+server/data/backups/
+server/uploads/fonts/*
+server/uploads/media/*
