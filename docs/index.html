@@ -1,0 +1,109 @@
+<!doctype html>
+<html lang="es">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Rappers Socials — Legal &amp; Privacy</title>
+    <style>
+      :root {
+        color-scheme: dark;
+        --bg: #09090d;
+        --card: #15141b;
+        --purple: #8b20ff;
+        --yellow: #ffc400;
+        --cyan: #00d9f5;
+        --text: #f5f5f5;
+        --muted: #a9a6ba;
+        --border: rgba(255, 255, 255, 0.12);
+      }
+      * { box-sizing: border-box; }
+      body {
+        margin: 0;
+        font-family: system-ui, -apple-system, 'Segoe UI', Roboto, sans-serif;
+        background: radial-gradient(circle at 12% 10%, rgba(139, 32, 255, 0.18), transparent 45%), var(--bg);
+        color: var(--text);
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 24px 16px;
+      }
+      .wrap {
+        width: 100%;
+        max-width: 640px;
+        background: var(--card);
+        border: 1px solid var(--border);
+        border-top: 3px solid var(--yellow);
+        border-radius: 18px;
+        padding: 28px 24px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.55);
+      }
+      h1 {
+        margin: 0 0 6px;
+        font-size: 1.7rem;
+        color: var(--yellow);
+      }
+      p {
+        margin: 0 0 20px;
+        color: var(--muted);
+        line-height: 1.6;
+      }
+      .links {
+        display: grid;
+        gap: 12px;
+      }
+      a.btn {
+        display: block;
+        text-decoration: none;
+        padding: 14px 16px;
+        border-radius: 12px;
+        background: rgba(139, 32, 255, 0.14);
+        border: 1px solid rgba(139, 32, 255, 0.48);
+        color: var(--text);
+        font-weight: 700;
+      }
+      a.btn span {
+        display: block;
+        font-weight: 400;
+        font-size: 0.85rem;
+        color: var(--muted);
+        margin-top: 3px;
+      }
+      a.btn:hover {
+        border-color: var(--yellow);
+      }
+      footer {
+        margin-top: 22px;
+        padding-top: 14px;
+        border-top: 1px solid var(--border);
+        font-size: 0.82rem;
+        color: var(--muted);
+      }
+      footer a { color: var(--cyan); }
+    </style>
+  </head>
+  <body>
+    <main class="wrap">
+      <h1>Rappers Socials</h1>
+      <p>Documentos legales oficiales de <strong>Rappers Socials</strong> (<code>com.rapperssocials.app</code>), operada por <strong>Néstor Anzola</strong>.</p>
+      <div class="links">
+        <a class="btn" href="./privacy.html">
+          Política de Privacidad / Privacy Policy
+          <span>Datos recopilados, permisos de Android, seguridad y eliminación de cuenta.</span>
+        </a>
+        <a class="btn" href="./terms.html">
+          Condiciones de Uso / Terms of Use
+          <span>Reglas de la comunidad, edad mínima (13+), moderación y disponibilidad.</span>
+        </a>
+        <a class="btn" href="https://github.com/nestoranzola481-cyber/Rappers-Socials">
+          Repositorio en GitHub (Licencia MIT)
+          <span>Código fuente y releases firmados.</span>
+        </a>
+      </div>
+      <footer>
+        Contacto: <a href="mailto:nestoranzola481@gmail.com">nestoranzola481@gmail.com</a> ·
+        App: <a href="https://rapperssocials.prod.page">rapperssocials.prod.page</a>
+      </footer>
+    </main>
+  </body>
+</html>
